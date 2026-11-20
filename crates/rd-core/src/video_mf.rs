@@ -21,6 +21,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
 use crate::codec::H264Frame;
+use crate::video::{bgrx_to_nv12, has_nal, HwEncoder};
 
 /// How long to wait for the encoder to ask for input or deliver output.
 const EVENT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -418,73 +419,27 @@ unsafe fn blob(t: &IMFMediaType, key: &GUID) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// Whether an Annex-B stream contains a NAL unit of `kind` (5 = IDR slice, 7 = SPS).
-pub fn has_nal(data: &[u8], kind: u8) -> bool {
-    let mut i = 0;
-    while i + 3 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            if data[i + 3] & 0x1F == kind {
-                return true;
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
+impl HwEncoder for MfEncoder {
+    fn name(&self) -> &str {
+        MfEncoder::name(self)
     }
-    false
-}
-
-/// `0x00RRGGBB` -> NV12, limited-range BT.601 (the matrix OpenH264 uses both ways).
-pub fn bgrx_to_nv12(px: &[u32], w: usize, h: usize, out: &mut Vec<u8>) {
-    out.resize(w * h * 3 / 2, 0);
-    let (y_plane, uv_plane) = out.split_at_mut(w * h);
-    let rgb = |p: u32| ((p >> 16 & 0xFF) as i32, (p >> 8 & 0xFF) as i32, (p & 0xFF) as i32);
-    for (y_row, src) in y_plane.chunks_exact_mut(w).zip(px.chunks_exact(w)) {
-        for (d, &p) in y_row.iter_mut().zip(src) {
-            let (r, g, b) = rgb(p);
-            // 0.2578125, 0.50390625, 0.09765625 in 1/256 units.
-            *d = ((66 * r + 129 * g + 25 * b + 128) >> 8).wrapping_add(16) as u8;
-        }
+    fn size(&self) -> (u32, u32) {
+        MfEncoder::size(self)
     }
-    for (cy, uv_row) in uv_plane.chunks_exact_mut(w).enumerate() {
-        let (r0, r1) = (&px[2 * cy * w..][..w], &px[(2 * cy + 1) * w..][..w]);
-        for cx in 0..w / 2 {
-            let (mut r, mut g, mut b) = (0, 0, 0);
-            for p in [r0[2 * cx], r0[2 * cx + 1], r1[2 * cx], r1[2 * cx + 1]] {
-                let c = rgb(p);
-                r += c.0;
-                g += c.1;
-                b += c.2;
-            }
-            let (r, g, b) = (r / 4, g / 4, b / 4);
-            // -0.1484375, -0.2890625, 0.4375 and 0.4375, -0.3671875, -0.0703125.
-            uv_row[2 * cx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-            uv_row[2 * cx + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-        }
+    fn set_bitrate(&mut self, bps: u32) {
+        MfEncoder::set_bitrate(self, bps)
+    }
+    fn force_keyframe(&mut self) {
+        MfEncoder::force_keyframe(self)
+    }
+    fn encode(&mut self, pixels: &[u32]) -> Result<H264Frame> {
+        MfEncoder::encode(self, pixels)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nal_scan() {
-        assert!(has_nal(&[0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x65, 9], 5));
-        assert!(has_nal(&[0, 0, 0, 1, 0x67, 1], 7));
-        assert!(!has_nal(&[0, 0, 1, 0x41, 1, 2, 3], 5));
-    }
-
-    #[test]
-    fn nv12_matches_reference_colours() {
-        let mut out = Vec::new();
-        bgrx_to_nv12(&[0x00FFFFFF; 4], 2, 2, &mut out);
-        assert_eq!(out, [235, 235, 235, 235, 128, 128]);
-        bgrx_to_nv12(&[0; 4], 2, 2, &mut out);
-        assert_eq!(out, [16, 16, 16, 16, 128, 128]);
-        bgrx_to_nv12(&[0x00FF0000; 4], 2, 2, &mut out);
-        assert_eq!(&out[4..], &[90, 240]);
-    }
 
     /// `cargo test -p rd-core --features h264 --release hardware_speed -- --ignored --nocapture`
     #[test]
@@ -516,43 +471,5 @@ mod tests {
         println!("NV12 conversion (CPU): {:.1} ms/frame", t.elapsed().as_secs_f64() * 100.0);
         println!("{}: {:.1} ms/frame, {} KB", hw.name(), t_hw.as_secs_f64() * 1000.0 / 90.0, b_hw / 1024);
         println!("OpenH264: {:.1} ms/frame, {} KB", t_sw.as_secs_f64() * 1000.0 / 90.0, b_sw / 1024);
-    }
-
-    /// Runs only where a hardware encoder exists (prints and passes otherwise).
-    #[test]
-    fn hardware_round_trip() {
-        let names = describe_hardware();
-        println!("hardware encoders: {names:?}");
-        let (w, h) = (640u32, 360u32);
-        let mut enc = match MfEncoder::new(w, h, 2_000_000, 30) {
-            Ok(e) => e,
-            Err(e) => {
-                println!("skipped: {e:#}");
-                return;
-            }
-        };
-        let mut dec = crate::video::H264Decoder::new().unwrap();
-        let mut out = crate::codec::Decoder::default();
-        for t in 0..10u32 {
-            let px: Vec<u32> = (0..w * h).map(|i| ((i % w + t * 8) % 256) << 16 | (i / w % 256) << 8 | 0x40).collect();
-            if t == 5 {
-                enc.force_keyframe();
-                enc.set_bitrate(1_000_000);
-            }
-            let f = enc.encode(&px).unwrap();
-            if t == 0 || t == 5 {
-                assert!(f.keyframe, "frame {t} should be a keyframe");
-            }
-            assert!(dec.decode(&f).unwrap(), "frame {t} did not decode");
-            dec.merge_into(&mut out, f.keyframe);
-            assert_eq!((out.width, out.height), (w, h));
-            let close = out
-                .pixels
-                .iter()
-                .zip(&px)
-                .filter(|(a, b)| (0..3).all(|s| ((**a >> (s * 8)) & 0xFF).abs_diff((**b >> (s * 8)) & 0xFF) <= 40))
-                .count();
-            assert!(close * 100 / px.len() >= 90, "frame {t}: only {close} close pixels");
-        }
     }
 }

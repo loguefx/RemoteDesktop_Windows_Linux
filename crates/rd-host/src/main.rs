@@ -635,11 +635,8 @@ fn main() -> Result<()> {
             for k in ["name", "owner", "upnp", "ask_to_allow", "web", "port", "bind", "listen", "backend", "fps", "max_viewers", "video_kbps", "video_encoder", "relay_addr", "relay_id"] {
                 println!("{k:<13} {}", db.setting(k)?.unwrap_or_else(|| "(default)".into()));
             }
-            #[cfg(windows)]
-            {
-                let hw = rd_core::video_mf::describe_hardware();
-                println!("hw encoders:  {}", if hw.is_empty() { "none (OpenH264 is used)".into() } else { hw.join(", ") });
-            }
+            let hw = rd_core::video::describe_hardware();
+            println!("hw encoders:  {}", if hw.is_empty() { "none (OpenH264 is used)".into() } else { hw.join(", ") });
             match rd_core::tls::host_fingerprint(&data_dir) {
                 Ok(fp) => println!("fingerprint:  {fp}"),
                 Err(_) => println!("fingerprint:  (no certificate yet)"),

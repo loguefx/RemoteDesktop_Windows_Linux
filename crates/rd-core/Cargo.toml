@@ -9,7 +9,7 @@ license.workspace = true
 default = ["tls"]
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:rcgen", "dep:sha2", "dep:webpki-roots"]
 p2p = ["tls", "dep:quinn", "dep:log", "dep:socket2"]
-h264 = ["dep:openh264", "dep:openh264-sys2", "dep:windows", "dep:log"]
+h264 = ["dep:openh264", "dep:openh264-sys2", "dep:windows", "dep:libloading", "dep:log"]
 clipboard = ["dep:arboard", "dep:png", "dep:log", "dep:clipboard-win"]
 
 [dependencies]
@@ -42,3 +42,9 @@ windows = { version = "0.58", optional = true, features = [
   "Win32_Media_MediaFoundation",
   "Win32_System_Com",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Hardware H.264 encoding through VA-API (part of the `h264` feature). libva is opened
+# at run time, so hosts without it (or without a GPU) still start; nothing to install
+# for building.
+libloading = { version = "0.8", optional = true }

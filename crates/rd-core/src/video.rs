@@ -110,8 +110,8 @@ impl H264Encoder {
 /// Which H.264 encoder to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderChoice {
-    /// The GPU's hardware encoder when there is one (Windows: Media Foundation), else
-    /// OpenH264.
+    /// The GPU's hardware encoder when there is one (Windows: Media Foundation, Linux:
+    /// VA-API), else OpenH264.
     Auto,
     /// Always OpenH264 on the CPU.
     Software,
@@ -128,15 +128,55 @@ impl std::str::FromStr for EncoderChoice {
     }
 }
 
+/// A hardware encoder backend (Media Foundation, VA-API): one fixed, even picture size;
+/// Annex B output with SPS/PPS in front of every keyframe; no B-frames; one frame in,
+/// one frame out; bitrate changes without a restart.
+pub(crate) trait HwEncoder: Send {
+    fn name(&self) -> &str;
+    fn size(&self) -> (u32, u32);
+    fn set_bitrate(&mut self, bps: u32);
+    fn force_keyframe(&mut self);
+    /// Encode one `0x00RRGGBB` picture of exactly [`HwEncoder::size`].
+    fn encode(&mut self, pixels: &[u32]) -> Result<H264Frame>;
+}
+
+/// Opens a hardware encoder: `(width, height, bitrate, fps)`.
+type OpenHw = fn(u32, u32, u32, u32) -> Result<Box<dyn HwEncoder>>;
+
+/// Whether this platform has a hardware encoder backend at all.
+const HW_PLATFORM: bool = cfg!(any(windows, target_os = "linux"));
+
+fn open_hardware(width: u32, height: u32, bitrate: u32, fps: u32) -> Result<Box<dyn HwEncoder>> {
+    #[cfg(windows)]
+    let enc = crate::video_mf::MfEncoder::new(width, height, bitrate, fps).map(|e| Box::new(e) as Box<dyn HwEncoder>);
+    #[cfg(target_os = "linux")]
+    let enc = crate::video_vaapi::VaapiEncoder::new(width, height, bitrate, fps).map(|e| Box::new(e) as Box<dyn HwEncoder>);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let enc = {
+        let _ = (width, height, bitrate, fps);
+        Err(anyhow::anyhow!("no hardware H.264 encoder on this platform"))
+    };
+    enc
+}
+
+/// Names of the hardware H.264 encoders this computer offers (for `rd-host info`).
+pub fn describe_hardware() -> Vec<String> {
+    #[cfg(windows)]
+    let names = crate::video_mf::describe_hardware();
+    #[cfg(target_os = "linux")]
+    let names = crate::video_vaapi::describe_hardware();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let names = Vec::new();
+    names
+}
+
 /// H.264 encoder that uses the hardware encoder when available and falls back to
 /// OpenH264 (for good, with a fresh keyframe) the first time the hardware fails.
 pub struct VideoEncoder {
     sw: H264Encoder,
-    #[cfg(windows)]
-    hw: Option<crate::video_mf::MfEncoder>,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    hw: Option<Box<dyn HwEncoder>>,
+    open_hw: OpenHw,
     try_hw: bool,
-    #[cfg_attr(not(windows), allow(dead_code))]
     fps: u32,
 }
 
@@ -144,20 +184,25 @@ impl VideoEncoder {
     pub fn new(bitrate: u32, fps: u32, choice: EncoderChoice) -> Result<Self> {
         Ok(VideoEncoder {
             sw: H264Encoder::new(bitrate, fps)?,
-            #[cfg(windows)]
             hw: None,
-            try_hw: choice == EncoderChoice::Auto && cfg!(windows),
+            open_hw: open_hardware,
+            try_hw: choice == EncoderChoice::Auto && HW_PLATFORM,
             fps,
         })
     }
 
+    /// With a stand-in hardware backend (tests).
+    #[cfg(test)]
+    fn with_hardware(bitrate: u32, fps: u32, open_hw: OpenHw) -> Self {
+        VideoEncoder { sw: H264Encoder::new(bitrate, fps).unwrap(), hw: None, open_hw, try_hw: true, fps }
+    }
+
     /// "hardware (NAME)" or "software".
     pub fn kind(&self) -> String {
-        #[cfg(windows)]
-        if let Some(hw) = &self.hw {
-            return format!("hardware ({})", hw.name());
+        match &self.hw {
+            Some(hw) => format!("hardware ({})", hw.name()),
+            None => "software".into(),
         }
-        "software".into()
     }
 
     pub fn bitrate(&self) -> u32 {
@@ -166,7 +211,6 @@ impl VideoEncoder {
 
     pub fn set_bitrate(&mut self, bps: u32) {
         self.sw.set_bitrate(bps);
-        #[cfg(windows)]
         if let Some(hw) = &mut self.hw {
             hw.set_bitrate(bps);
         }
@@ -174,14 +218,12 @@ impl VideoEncoder {
 
     pub fn force_keyframe(&mut self) {
         self.sw.force_keyframe();
-        #[cfg(windows)]
         if let Some(hw) = &mut self.hw {
             hw.force_keyframe();
         }
     }
 
     pub fn encode(&mut self, width: u32, height: u32, pixels: &[u32]) -> Result<H264Frame> {
-        #[cfg(windows)]
         if self.try_hw && supported(width, height) {
             match self.encode_hw(width, height, pixels) {
                 Ok(f) => return Ok(f),
@@ -196,13 +238,12 @@ impl VideoEncoder {
         self.sw.encode(width, height, pixels)
     }
 
-    #[cfg(windows)]
     fn encode_hw(&mut self, width: u32, height: u32, pixels: &[u32]) -> Result<H264Frame> {
         let (w, h) = (width & !1, height & !1);
         if self.hw.as_ref().map(|e| e.size()) != Some((w, h)) {
             // New size: a new encoder (its first frame is a keyframe).
             self.hw = None;
-            self.hw = Some(crate::video_mf::MfEncoder::new(w, h, self.sw.bitrate(), self.fps)?);
+            self.hw = Some((self.open_hw)(w, h, self.sw.bitrate(), self.fps)?);
         }
         let hw = self.hw.as_mut().unwrap();
         if (w, h) == (width, height) {
@@ -211,6 +252,74 @@ impl VideoEncoder {
             let crop: Vec<u32> =
                 pixels.chunks_exact(width as usize).take(h as usize).flat_map(|row| &row[..w as usize]).copied().collect();
             hw.encode(&crop)
+        }
+    }
+}
+
+/// Start of each NAL unit in an Annex B stream: (start code offset, NAL header offset).
+fn nal_starts(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            // A 4-byte start code (00 00 00 01) belongs to this unit too.
+            let sc = if i > 0 && data[i - 1] == 0 { i - 1 } else { i };
+            out.push((sc, i + 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Whether an Annex-B stream contains a NAL unit of `kind` (5 = IDR slice, 7 = SPS).
+pub fn has_nal(data: &[u8], kind: u8) -> bool {
+    nal_starts(data).iter().any(|&(_, n)| data[n] & 0x1F == kind)
+}
+
+/// The SPS and PPS units of an Annex B stream (start codes included), to put in front
+/// of a keyframe that comes without them.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parameter_sets(data: &[u8]) -> Vec<u8> {
+    let starts = nal_starts(data);
+    let mut out = Vec::new();
+    for (i, &(sc, n)) in starts.iter().enumerate() {
+        if matches!(data[n] & 0x1F, 7 | 8) {
+            let end = starts.get(i + 1).map_or(data.len(), |&(next, _)| next);
+            out.extend_from_slice(&data[sc..end]);
+        }
+    }
+    out
+}
+
+/// `0x00RRGGBB` -> NV12, limited-range BT.601 (the matrix OpenH264 uses both ways).
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) fn bgrx_to_nv12(px: &[u32], w: usize, h: usize, out: &mut Vec<u8>) {
+    out.resize(w * h * 3 / 2, 0);
+    let (y_plane, uv_plane) = out.split_at_mut(w * h);
+    let rgb = |p: u32| ((p >> 16 & 0xFF) as i32, (p >> 8 & 0xFF) as i32, (p & 0xFF) as i32);
+    for (y_row, src) in y_plane.chunks_exact_mut(w).zip(px.chunks_exact(w)) {
+        for (d, &p) in y_row.iter_mut().zip(src) {
+            let (r, g, b) = rgb(p);
+            // 0.2578125, 0.50390625, 0.09765625 in 1/256 units.
+            *d = ((66 * r + 129 * g + 25 * b + 128) >> 8).wrapping_add(16) as u8;
+        }
+    }
+    for (cy, uv_row) in uv_plane.chunks_exact_mut(w).enumerate() {
+        let (r0, r1) = (&px[2 * cy * w..][..w], &px[(2 * cy + 1) * w..][..w]);
+        for cx in 0..w / 2 {
+            let (mut r, mut g, mut b) = (0, 0, 0);
+            for p in [r0[2 * cx], r0[2 * cx + 1], r1[2 * cx], r1[2 * cx + 1]] {
+                let c = rgb(p);
+                r += c.0;
+                g += c.1;
+                b += c.2;
+            }
+            let (r, g, b) = (r / 4, g / 4, b / 4);
+            // -0.1484375, -0.2890625, 0.4375 and 0.4375, -0.3671875, -0.0703125.
+            uv_row[2 * cx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            uv_row[2 * cx + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
         }
     }
 }
@@ -400,6 +509,145 @@ mod tests {
         }
         assert_eq!(out.pixels[5], 0x00ABCDEF, "untouched block must keep the sharp pixel");
         assert!(close(out.pixels[(60 * w + 120) as usize], 0x00FF0000));
+    }
+
+    #[test]
+    fn nal_scan() {
+        assert!(has_nal(&[0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x65, 9], 5));
+        assert!(has_nal(&[0, 0, 0, 1, 0x67, 1], 7));
+        assert!(!has_nal(&[0, 0, 1, 0x41, 1, 2, 3], 5));
+        let s = [0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9];
+        assert_eq!(parameter_sets(&s), [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3]);
+    }
+
+    #[test]
+    fn nv12_matches_reference_colours() {
+        let mut out = Vec::new();
+        bgrx_to_nv12(&[0x00FFFFFF; 4], 2, 2, &mut out);
+        assert_eq!(out, [235, 235, 235, 235, 128, 128]);
+        bgrx_to_nv12(&[0; 4], 2, 2, &mut out);
+        assert_eq!(out, [16, 16, 16, 16, 128, 128]);
+        bgrx_to_nv12(&[0x00FF0000; 4], 2, 2, &mut out);
+        assert_eq!(&out[4..], &[90, 240]);
+    }
+
+    /// Stand-in hardware encoder that works for `works` frames, then fails like a lost
+    /// GPU would.
+    struct FakeHw {
+        size: (u32, u32),
+        frames: u32,
+        works: u32,
+    }
+
+    impl HwEncoder for FakeHw {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn size(&self) -> (u32, u32) {
+            self.size
+        }
+        fn set_bitrate(&mut self, _: u32) {}
+        fn force_keyframe(&mut self) {}
+        fn encode(&mut self, pixels: &[u32]) -> Result<H264Frame> {
+            assert_eq!(pixels.len() as u32, self.size.0 * self.size.1, "hardware gets even sizes");
+            self.frames += 1;
+            if self.frames > self.works {
+                bail!("device lost");
+            }
+            Ok(H264Frame { width: self.size.0, height: self.size.1, keyframe: self.frames == 1, data: vec![0, 0, 0, 1, 0x65] })
+        }
+    }
+
+    #[test]
+    fn hardware_failure_falls_back_to_openh264() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static OPENS: AtomicU32 = AtomicU32::new(0);
+        fn open(w: u32, h: u32, _: u32, _: u32) -> Result<Box<dyn HwEncoder>> {
+            OPENS.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeHw { size: (w, h), frames: 0, works: 2 }))
+        }
+        let (w, h) = (161u32, 97u32);
+        let mut enc = VideoEncoder::with_hardware(2_000_000, 30, open);
+        let mut dec = H264Decoder::new().unwrap();
+        for t in 0..2 {
+            let f = enc.encode(w, h, &picture(w, h, t)).unwrap();
+            assert_eq!(f.data, [0, 0, 0, 1, 0x65], "frame {t} comes from the hardware");
+            assert_eq!((f.width, f.height), (160, 96));
+            assert_eq!(enc.kind(), "hardware (fake)");
+        }
+        // The hardware fails: the same call still returns a frame, a keyframe from
+        // OpenH264 that a decoder can start from.
+        enc.set_bitrate(1_000_000);
+        let f = enc.encode(w, h, &picture(w, h, 2)).unwrap();
+        assert!(f.keyframe);
+        assert_eq!(enc.kind(), "software");
+        assert!(dec.decode(&f).unwrap());
+        for t in 3..6 {
+            let f = enc.encode(w, h, &picture(w, h, t)).unwrap();
+            assert!(!f.keyframe, "frame {t}");
+            assert!(dec.decode(&f).unwrap());
+        }
+        enc.force_keyframe();
+        assert!(enc.encode(w, h, &picture(w, h, 6)).unwrap().keyframe);
+        assert_eq!(enc.bitrate(), 1_000_000);
+        assert_eq!(OPENS.load(Ordering::SeqCst), 1, "the hardware is not tried again");
+    }
+
+    #[test]
+    fn missing_hardware_is_tried_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static OPENS: AtomicU32 = AtomicU32::new(0);
+        fn open(_: u32, _: u32, _: u32, _: u32) -> Result<Box<dyn HwEncoder>> {
+            OPENS.fetch_add(1, Ordering::SeqCst);
+            bail!("no GPU render node")
+        }
+        let (w, h) = (128u32, 64u32);
+        let mut enc = VideoEncoder::with_hardware(2_000_000, 30, open);
+        let mut dec = H264Decoder::new().unwrap();
+        for t in 0..4 {
+            let f = enc.encode(w, h, &picture(w, h, t)).unwrap();
+            assert_eq!(f.keyframe, t == 0, "frame {t}");
+            assert!(dec.decode(&f).unwrap());
+            assert_eq!(enc.kind(), "software");
+        }
+        assert_eq!(OPENS.load(Ordering::SeqCst), 1);
+    }
+
+    /// The platform's real hardware encoder, where there is one (prints and passes
+    /// otherwise, e.g. on CI machines without a GPU).
+    #[test]
+    fn hardware_round_trip() {
+        println!("hardware encoders: {:?}", describe_hardware());
+        let (w, h) = (640u32, 360u32);
+        let mut enc = match open_hardware(w, h, 2_000_000, 30) {
+            Ok(e) => e,
+            Err(e) => {
+                println!("skipped: {e:#}");
+                return;
+            }
+        };
+        println!("using {}", enc.name());
+        let mut dec = H264Decoder::new().unwrap();
+        let mut out = Decoder::default();
+        for t in 0..10u32 {
+            let px: Vec<u32> = (0..w * h).map(|i| ((i % w + t * 8) % 256) << 16 | (i / w % 256) << 8 | 0x40).collect();
+            if t == 5 {
+                enc.force_keyframe();
+                enc.set_bitrate(1_000_000);
+            }
+            let f = enc.encode(&px).unwrap();
+            if t == 0 || t == 5 {
+                assert!(f.keyframe, "frame {t} should be a keyframe");
+            }
+            if f.keyframe {
+                assert!(has_nal(&f.data, 7) && has_nal(&f.data, 8), "frame {t}: keyframe without SPS/PPS");
+            }
+            assert!(dec.decode(&f).unwrap(), "frame {t} did not decode");
+            dec.merge_into(&mut out, f.keyframe);
+            assert_eq!((out.width, out.height), (w, h));
+            let good = out.pixels.iter().zip(&px).filter(|(a, b)| close(**a, **b)).count();
+            assert!(good * 100 / px.len() >= 90, "frame {t}: only {good} close pixels");
+        }
     }
 
     #[test]

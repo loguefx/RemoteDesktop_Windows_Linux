@@ -30,6 +30,8 @@ pub mod http;
 pub mod video;
 #[cfg(all(feature = "h264", windows))]
 pub mod video_mf;
+#[cfg(all(feature = "h264", target_os = "linux"))]
+pub mod video_vaapi;
 #[cfg(feature = "p2p")]
 pub mod p2p;
 

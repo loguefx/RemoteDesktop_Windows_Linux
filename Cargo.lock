@@ -3226,6 +3226,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "clipboard-win",
+ "libloading",
  "log",
  "lz4_flex",
  "openh264",

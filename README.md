@@ -37,8 +37,10 @@ A Chrome-Remote-Desktop-style remote access tool written in Rust.
   **Disconnect** button for the person at the computer.
 - **Dynamic DNS** (optional, e.g. a free DuckDNS name) keeps a computer reachable from outside after
   the internet provider changes its home address.
-- **Video** is H.264 by default, with a bitrate that adapts to the connection. On Windows the GPU's
-  hardware encoder (NVIDIA, AMD or Intel) does the work when there is one. Still parts of the
+- **Video** is H.264 by default, with a bitrate that adapts to the connection. The GPU's hardware
+  encoder does the work when there is one: on Windows NVIDIA, AMD or Intel; on Linux Intel or AMD
+  through VA-API (needs the VA-API driver, e.g. `intel-media-va-driver` or `mesa-va-drivers`;
+  NVIDIA's VA-API driver only decodes, so NVIDIA GPUs on Linux use OpenH264). Still parts of the
   screen are then resent losslessly, so text ends up pixel-exact. A lossless-only mode is one click away.
 - **Linux** supports **X11** (MIT-SHM + XTest + RandR) and **Wayland** (xdg-desktop-portal +
   PipeWire). The right one is picked for each session automatically.
@@ -195,7 +197,7 @@ Options:
 | `--fps` | `30` | Frame rate limit |
 | `--max-viewers` | `4` | Most viewers allowed on one desktop at once |
 | `--video-kbps` | `20000` | Highest H.264 bitrate per viewer, in kbit/s |
-| `--video-encoder` | `auto` | `auto` uses the GPU's hardware H.264 encoder when there is one (Windows), falling back to OpenH264; `software` always uses OpenH264 |
+| `--video-encoder` | `auto` | `auto` uses the GPU's hardware H.264 encoder when there is one (Windows: Media Foundation; Linux: VA-API on Intel and AMD GPUs), falling back to OpenH264; `software` always uses OpenH264. `rd-host info` lists the hardware encoders found |
 | `--name NAME` | computer name | Name shown in the app |
 | `--owner USER` + `--pin-file FILE` | – | PIN-only owner account (the file is deleted after reading) |
 | `--upnp` | off | Forward the port on the router (UPnP) for access from the internet |
