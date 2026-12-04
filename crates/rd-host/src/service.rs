@@ -290,41 +290,42 @@ mod win {
         Ok(true)
     }
 
-    /// Copy `src` over the installed program `dst`. The old one may still be running for
-    /// a moment after the service stopped (the service process exiting, or a desktop
-    /// agent still closing; an automatic update is started by that very service), so
-    /// keep trying for a few seconds, then move it out of the way: Windows lets a running
-    /// program be renamed, not overwritten. By then the old service is already deleted,
-    /// so giving up here would leave the computer without remote access.
+    /// Put `src` in place of the installed program `dst`, which may be running (the
+    /// service, a desktop agent, or the service that started an automatic update):
+    /// Windows won't overwrite a running program but lets it be renamed, so the old one
+    /// moves to `rd-host.old.exe` first. If the copy still fails, the old program is put
+    /// back, so the computer keeps a working service.
     fn replace_program(src: &Path, dst: &Path) -> Result<()> {
+        if std::fs::copy(src, dst).is_ok() {
+            return Ok(());
+        }
         let old = dst.with_extension("old.exe");
         let _ = std::fs::remove_file(&old);
-        for _ in 0..20 {
-            if std::fs::copy(src, dst).is_ok() {
-                return Ok(());
+        let moved = dst.exists() && std::fs::rename(dst, &old).is_ok();
+        if let Err(e) = std::fs::copy(src, dst) {
+            if moved {
+                let _ = std::fs::rename(&old, dst);
             }
-            std::thread::sleep(Duration::from_millis(500));
+            return Err(e).with_context(|| format!("copy binary to {}", dst.display()));
         }
-        if dst.exists() {
-            let _ = std::fs::rename(dst, &old);
-        }
-        std::fs::copy(src, dst).with_context(|| format!("copy binary to {}", dst.display()))?;
         Ok(())
     }
 
     pub fn install(opts: InstallOptions) -> Result<()> {
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
             .context("cannot open the Service Control Manager - run this from an elevated (Administrator) terminal")?;
-        if stop_and_delete_existing(&manager)? {
-            println!("Replacing existing '{SERVICE_NAME}' service.");
-        }
-
+        // The new program goes in place before the old service is touched: if that
+        // fails, the computer keeps its working service (it matters most for automatic
+        // updates, with nobody at the computer to fix it).
         let dir = install_dir();
         std::fs::create_dir_all(&dir)?;
         let exe = dir.join("rd-host.exe");
         let me = std::env::current_exe()?;
         if !same_file(&me, &exe) {
             replace_program(&me, &exe)?;
+        }
+        if stop_and_delete_existing(&manager)? {
+            println!("Replacing existing '{SERVICE_NAME}' service.");
         }
 
         if opts.app {
@@ -576,6 +577,34 @@ mod win {
         match (a.canonicalize(), b.canonicalize()) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The situation of an automatic update: the installed program is still running.
+        #[test]
+        fn replaces_a_running_program() {
+            let dir = std::env::temp_dir().join(format!("rd-replace-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let running = dir.join("rd-host.exe");
+            let windir = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            std::fs::copy(windir.join(r"System32\PING.EXE"), &running).unwrap();
+            let mut child = Command::new(&running).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(std::fs::copy(windir.join(r"System32\whoami.exe"), &running).is_err(), "a running program can't be overwritten");
+
+            let new = dir.join("new.exe");
+            std::fs::write(&new, b"new program").unwrap();
+            replace_program(&new, &running).unwrap();
+            assert_eq!(std::fs::read(&running).unwrap(), b"new program");
+            assert!(dir.join("rd-host.old.exe").exists());
+
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
