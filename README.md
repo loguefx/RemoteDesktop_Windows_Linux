@@ -72,9 +72,10 @@ computer (and the service, if remote access is on). `rd-client uninstall` opens 
 too; it turns remote access off and removes the app, and can also delete the accounts, PINs and
 certificate.
 
-The app checks GitHub for a newer release when it starts and offers *Update now*; set
-`RD_NO_UPDATE_CHECK=1` to turn that off. The release also has the plain programs (`.zip` /
-`.tar.gz`) for scripting.
+Computers with remote access turned on **update themselves** when a new release is out (see
+[Updates](#updates)). The app also checks GitHub for a newer release when it starts and offers
+*Update now*; set `RD_NO_UPDATE_CHECK=1` to turn that off. The release also has the plain
+programs (`.zip` / `.tar.gz`) for scripting.
 
 **Making the installer yourself** after building: `rd-client make-installer --host
 target/release/rd-host RD-Remote-Desktop-Setup` (add `.exe` on Windows). It's the app with
@@ -378,10 +379,27 @@ while you're away.
 
 ## Updates
 
-When a new release is out, the app shows *Update now*. It downloads the release for your system,
-checks it against the SHA-256 checksum GitHub publishes for it, and installs it with administrator
-rights (`rd-host install --update`, which keeps every setting, account and the certificate). Then
-the new app starts.
+**Automatic.** A computer with remote access turned on installs new releases by itself, with no
+installer and nobody at the screen. Its service checks GitHub about ten minutes after starting
+and then every six hours. A newer release's download for the system is checked against the
+SHA-256 checksum GitHub publishes for it, unpacked and test-run, and installed once nobody is
+connected (`rd-host install --update`: the service and the app are replaced, and every setting,
+account and the certificate is kept). The service then restarts on the new version; an app window
+that was open keeps running the old version until it's reopened. A version that fails to install
+on a computer isn't tried there again; the next release is.
+
+| Command (Administrator / `sudo`) | What it does |
+|---|---|
+| `rd-host auto-update` | Shows whether it's on and whether a newer version exists |
+| `rd-host auto-update off` / `on` | Turns automatic updates off or back on (on by default) |
+| `rd-host auto-update now` | Updates this computer right away |
+
+Computers on 0.2.4 or older don't have this yet: update them once with *Update now* or the
+installer, and they update themselves from then on.
+
+**From the app.** When a new release is out, the app shows *Update now*. It downloads the release
+for your system, checks it the same way, and installs it with administrator rights. Then the new
+app starts. This is how computers that only have the app (no remote access) update.
 
 ## Users and permissions
 

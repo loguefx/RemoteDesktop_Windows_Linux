@@ -14,6 +14,7 @@
 
 mod agent;
 mod audio_cap;
+mod autoupdate;
 mod clip;
 mod daemon;
 mod db;
@@ -197,6 +198,12 @@ enum Cmd {
     },
     /// Show configuration, certificate fingerprint and recent audit log.
     Info,
+    /// Automatic updates from new releases: `on` (default) or `off`; `now` updates at
+    /// once; nothing shows the state and whether a newer version exists.
+    #[command(name = "auto-update")]
+    AutoUpdate {
+        what: Option<String>,
+    },
     /// Capture a single frame to a BMP file using the selected backend.
     Snapshot {
         out: PathBuf,
@@ -343,6 +350,9 @@ pub(crate) fn load_config(data_dir: PathBuf, spawn_mode: spawn::SpawnMode, agent
     };
     let ask_to_allow = get("ask_to_allow").as_deref() == Some("on");
     let web = get("web").as_deref() != Some("off");
+    // Only the installed service updates itself (`rd-host run` is for testing); whether
+    // it's on is read again before every check, so `auto-update off` needs no restart.
+    let auto_update = spawn_mode == spawn::SpawnMode::UserSession && std::env::var_os("RD_NO_AUTO_UPDATE").is_none();
     Ok(daemon::Config {
         data_dir,
         bind,
@@ -360,6 +370,7 @@ pub(crate) fn load_config(data_dir: PathBuf, spawn_mode: spawn::SpawnMode, agent
         ddns,
         ask_to_allow,
         web,
+        auto_update,
     })
 }
 
@@ -629,10 +640,14 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::AutoUpdate { what } => {
+            init_logging(None);
+            autoupdate::command(&data_dir, what.as_deref())
+        }
         Cmd::Info => {
             let db = db::Db::open(&data_dir)?;
             println!("data dir:     {}", data_dir.display());
-            for k in ["name", "owner", "upnp", "ask_to_allow", "web", "port", "bind", "listen", "backend", "fps", "max_viewers", "video_kbps", "video_encoder", "relay_addr", "relay_id"] {
+            for k in ["name", "owner", "upnp", "ask_to_allow", "web", "port", "bind", "listen", "backend", "fps", "max_viewers", "video_kbps", "video_encoder", "auto_update", "relay_addr", "relay_id"] {
                 println!("{k:<13} {}", db.setting(k)?.unwrap_or_else(|| "(default)".into()));
             }
             let hw = rd_core::video::describe_hardware();

@@ -60,6 +60,8 @@ pub struct Config {
     pub ask_to_allow: bool,
     /// Serve the browser viewer on the same port.
     pub web: bool,
+    /// Install newer releases by itself (the installed service only).
+    pub auto_update: bool,
 }
 
 pub(crate) struct Shared {
@@ -76,6 +78,14 @@ pub(crate) struct Shared {
 impl Shared {
     pub(crate) fn web_enabled(&self) -> bool {
         self.cfg.web
+    }
+
+    /// Whether anyone is connected or waiting to be let in (updates wait for that).
+    pub(crate) async fn in_use(&self) -> bool {
+        match self.desk.lock().await.as_ref() {
+            Some(d) => !d.viewers.lock().unwrap().is_empty() || !d.asks.lock().unwrap().is_empty(),
+            None => false,
+        }
     }
 }
 
@@ -157,6 +167,9 @@ pub async fn serve(cfg: Config, mut shutdown: watch::Receiver<bool>) -> Result<(
     }
     if listener.is_none() && shared.cfg.relay.is_none() {
         bail!("neither direct listening nor a relay is configured");
+    }
+    if shared.cfg.auto_update {
+        tokio::spawn(crate::autoupdate::run(shared.clone(), shared.cfg.data_dir.clone()));
     }
 
     loop {

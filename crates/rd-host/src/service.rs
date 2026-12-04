@@ -290,6 +290,28 @@ mod win {
         Ok(true)
     }
 
+    /// Copy `src` over the installed program `dst`. The old one may still be running for
+    /// a moment after the service stopped (the service process exiting, or a desktop
+    /// agent still closing; an automatic update is started by that very service), so
+    /// keep trying for a few seconds, then move it out of the way: Windows lets a running
+    /// program be renamed, not overwritten. By then the old service is already deleted,
+    /// so giving up here would leave the computer without remote access.
+    fn replace_program(src: &Path, dst: &Path) -> Result<()> {
+        let old = dst.with_extension("old.exe");
+        let _ = std::fs::remove_file(&old);
+        for _ in 0..20 {
+            if std::fs::copy(src, dst).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if dst.exists() {
+            let _ = std::fs::rename(dst, &old);
+        }
+        std::fs::copy(src, dst).with_context(|| format!("copy binary to {}", dst.display()))?;
+        Ok(())
+    }
+
     pub fn install(opts: InstallOptions) -> Result<()> {
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
             .context("cannot open the Service Control Manager - run this from an elevated (Administrator) terminal")?;
@@ -302,7 +324,7 @@ mod win {
         let exe = dir.join("rd-host.exe");
         let me = std::env::current_exe()?;
         if !same_file(&me, &exe) {
-            std::fs::copy(&me, &exe).with_context(|| format!("copy binary to {}", exe.display()))?;
+            replace_program(&me, &exe)?;
         }
 
         if opts.app {
