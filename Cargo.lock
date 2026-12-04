@@ -3189,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "rd-client"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -3221,7 +3221,7 @@ dependencies = [
 
 [[package]]
 name = "rd-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3247,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "rd-host"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3277,7 +3277,7 @@ dependencies = [
 
 [[package]]
 name = "rd-platform"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3292,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "rd-relay"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "clap",
